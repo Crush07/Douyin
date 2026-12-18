@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import async_playwright, Page
 
 COOKIE_FILE = Path(__file__).with_name("douyin_cookies.json")
-OUTPUT = Path("author_list.json")
+OUTPUT = Path(__file__).with_name("author_list.json")
 HOME_URL = "https://www.douyin.com/"
 USER_ID_RE = re.compile(r"/user/([^/?#]+)")
 
@@ -128,6 +128,7 @@ async def main():
         await ensure_login(main_page, context)
 
         lst = load_list()
+        known_urls = set(list_all())
         print("\n=== 操作说明 ===")
         print("1. 在浏览器手动点头像（新标签打开博主主页），等页面加载完毕")
         print("2. 终端直接回车，脚本自动寻找抖音博主主页记录")
@@ -151,11 +152,13 @@ async def main():
                 continue
 
             current_url = normalize_author_url(target_page.url)
-            if current_url in lst:
+            if current_url in known_urls:
                 print(f"✅ 已存在：{current_url}")
             else:
-                lst.append(current_url)
-                print(f"📌 新增：{current_url}，总数：{len(lst)}")
+                known_urls.add(current_url)
+                # 新格式保存为对象，保留昵称/头像等资料的扩展空间
+                lst.append({"author_url": current_url})
+                print(f"📌 新增：{current_url}，总数：{len(known_urls)}")
                 save_list(lst)
 
         print(f"\n结束，共保存 {len(lst)} 个博主地址，文件：{OUTPUT}")
@@ -163,7 +166,34 @@ async def main():
 
 
 def list_all() -> list[str]:
-    return load_list()
+    """读取作者列表，兼容两种格式：
+
+    旧格式：["https://www.douyin.com/user/xxx"]
+    新格式：[{"author_url": "...", "sec_uid": "...", ...}]
+
+    返回去重后的作者主页 URL 列表。
+    """
+    raw = load_list()
+    if not isinstance(raw, list):
+        raise ValueError("author_list.json 必须是数组")
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            url = item
+        elif isinstance(item, dict):
+            url = item.get("author_url") or ""
+            if not url and item.get("sec_uid"):
+                url = f"https://www.douyin.com/user/{item['sec_uid']}"
+        else:
+            continue
+        url = url.strip() if isinstance(url, str) else ""
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        urls.append(url)
+    return urls
 
 
 if __name__ == "__main__":

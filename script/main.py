@@ -143,6 +143,34 @@ def load_existing_results() -> None:
     log(f"已加载已有结果：{len(authors_data)} 个作者，{len(seen_ids)} 条去重视频")
 
 
+def load_author_profiles() -> None:
+    """将 author_list.json 中的作者资料同步到抓取结果（已有字段不覆盖）。"""
+    author_file = Path(__file__).with_name("author_list.json")
+    if not author_file.exists():
+        return
+    try:
+        raw = json.loads(author_file.read_text(encoding="utf-8"))
+    except Exception as e:
+        log(f"读取作者资料失败：{e}")
+        return
+    if not isinstance(raw, list):
+        return
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("author_url")
+        if not url and item.get("sec_uid"):
+            url = f"https://www.douyin.com/user/{item['sec_uid']}"
+        if not url:
+            continue
+        info = get_author(url)["author_info"]
+        for field in ("nickname", "douyin_id", "avatar", "signature"):
+            value = item.get(field)
+            if value and not info.get(field):
+                info[field] = value
+    log(f"已从 author_list.json 同步作者资料：{len(authors_data)} 个作者")
+
+
 def save_results() -> None:
     """以作者为主体保存，每个作者抓完就增量落盘一次。"""
     output = {"authors": list(authors_data.values())}
@@ -295,6 +323,7 @@ async def main() -> None:
 
     # 先加载已有数据，再开始增量抓取
     load_existing_results()
+    load_author_profiles()
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=HEADLESS)
