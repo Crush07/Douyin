@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 
 const data = ref({ authors: [] })
 const loading = ref(true)
@@ -10,6 +10,25 @@ const sortOrder = ref('newest')
 const pageSize = 24
 const visibleCount = ref(pageSize)
 const selectedVideo = ref(null)
+
+// 播放器 DOM
+const videoStage = ref(null)
+const videoElement = ref(null)
+
+// 弹幕状态
+const danmakuEnabled = ref(true)
+const currentVideoTime = ref(0)
+// 弹幕滚动动画时长（秒），需与 style.css 中 .danmaku-item 的 animation-duration 保持一致
+const DANMAKU_DURATION = 18
+
+// 当前视频弹幕
+const danmakuList = computed(() => {
+  const list = selectedVideo.value?.danmaku
+  return Array.isArray(list) ? list : []
+})
+
+// 是否有弹幕
+const hasDanmaku = computed(() => danmakuList.value.length > 0)
 
 const authors = computed(() => Array.isArray(data.value?.authors) ? data.value.authors : [])
 const allVideos = computed(() => authors.value.flatMap(author =>
@@ -70,13 +89,120 @@ function proxiedVideoUrl(video) {
 }
 function openVideo(video) {
   if (!videoUrlOf(video)) return
+  currentVideoTime.value = 0
+  visibleMap.clear()
+  visibleDanmaku.value = []
   selectedVideo.value = video
 }
+// 解析弹幕时间：支持 00:05、01:23、01:02:03 和数字秒数
+function parseDanmakuTime(value) {
+  if (typeof value === 'number') return value
+
+  const text = String(value || '').trim()
+
+  if (/^\d+(\.\d+)?$/.test(text)) {
+    return Number(text)
+  }
+
+  const parts = text.split(':').map(Number)
+
+  if (!parts.length || parts.some(Number.isNaN)) return -1
+
+  return parts.reduce((total, part) => total * 60 + part, 0)
+}
+// 预解析弹幕：只在弹幕列表变化时执行，避免每次 timeupdate 重复解析时间
+const parsedDanmaku = computed(() =>
+  danmakuList.value.map((item, index) => {
+    const start = parseDanmakuTime(item.time)
+
+    return {
+      ...item,
+      index,
+      start,
+      key: `${index}-${start}-${item.content || ''}`,
+    }
+  })
+)
+// 当前显示中的弹幕：timeupdate 只负责进出时间窗口，移动完全交给 CSS 动画
+const visibleDanmaku = ref([])
+let visibleMap = new Map()
+
+function syncDanmaku() {
+  if (!danmakuEnabled.value) {
+    visibleMap.clear()
+    if (visibleDanmaku.value.length) visibleDanmaku.value = []
+    return
+  }
+
+  const now = currentVideoTime.value
+  const next = []
+
+  for (const item of parsedDanmaku.value) {
+    if (!item.content || item.start < 0) continue
+
+    const elapsed = now - item.start
+    if (elapsed < 0 || elapsed >= DANMAKU_DURATION) continue
+
+    let entry = visibleMap.get(item.key)
+    if (!entry) {
+      // 首次进入时间窗口时固定动画进度，之后不再随 timeupdate 改动
+      entry = { ...item, delay: elapsed }
+      visibleMap.set(item.key, entry)
+    }
+    next.push(entry)
+  }
+
+  const alive = new Set(next.map(item => item.key))
+  for (const key of visibleMap.keys()) {
+    if (!alive.has(key)) visibleMap.delete(key)
+  }
+
+  // 成员没变化就不更新引用，避免每个 timeupdate 都触发重新渲染
+  const current = visibleDanmaku.value
+  if (next.length !== current.length || next.some((item, i) => item !== current[i])) {
+    visibleDanmaku.value = next
+  }
+}
+// 视频时间更新
+function updateVideoTime() {
+  if (!videoElement.value) return
+  currentVideoTime.value = videoElement.value.currentTime || 0
+  syncDanmaku()
+}
+// 跳转后重新对齐弹幕动画进度
+function handleSeeked() {
+  visibleMap = new Map()
+  updateVideoTime()
+}
+watch(danmakuEnabled, syncDanmaku)
+// 全屏切换
+async function toggleFullscreen() {
+  const element = videoStage.value
+  if (!element) return
+
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen()
+    } else if (element.requestFullscreen) {
+      await element.requestFullscreen()
+    } else if (element.webkitRequestFullscreen) {
+      element.webkitRequestFullscreen()
+    }
+  } catch (error) {
+    console.error('全屏切换失败：', error)
+  }
+}
+// 关闭视频时重置播放器状态
 function closeVideo() {
   selectedVideo.value = null
+  currentVideoTime.value = 0
+  visibleMap.clear()
+  visibleDanmaku.value = []
+  danmakuEnabled.value = true
 }
 function onKeydown(event) {
-  if (event.key === 'Escape') closeVideo()
+  // 全屏时 Esc 交给浏览器退出全屏，不关闭弹窗
+  if (event.key === 'Escape' && !document.fullscreenElement) closeVideo()
 }
 function loadMore() {
   visibleCount.value += pageSize
@@ -269,15 +395,72 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             </div>
             <button type="button" class="modal-close" @click="closeVideo" aria-label="关闭">×</button>
           </header>
-          <video
-            :key="selectedVideo.aweme_id"
-            :src="proxiedVideoUrl(selectedVideo)"
-            controls
-            autoplay
-            playsinline
-            preload="metadata"
-            referrerpolicy="no-referrer"
-          ></video>
+
+          <!-- 视频播放区域 -->
+          <div ref="videoStage" class="video-stage">
+            <video
+              :key="selectedVideo.aweme_id"
+              ref="videoElement"
+              :src="proxiedVideoUrl(selectedVideo)"
+              controls
+              autoplay
+              playsinline
+              preload="metadata"
+              referrerpolicy="no-referrer"
+              @timeupdate="updateVideoTime"
+              @seeked="handleSeeked"
+              @loadedmetadata="updateVideoTime"
+            ></video>
+
+            <!-- 弹幕显示层 -->
+            <div v-if="danmakuEnabled && hasDanmaku" class="danmaku-layer">
+              <div
+                v-for="item in visibleDanmaku"
+                :key="item.key"
+                class="danmaku-item"
+                :style="{
+                  top: `${12 + (item.index % 7) * 12}%`,
+                  animationDelay: `-${item.delay}s`
+                }"
+              >
+                {{ item.content }}
+              </div>
+            </div>
+          </div>
+
+          <!-- 播放器工具栏 -->
+          <div class="player-toolbar">
+            <div class="danmaku-info">
+              <span class="danmaku-count">弹幕 {{ danmakuList.length }} 条</span>
+              <span v-if="selectedVideo.danmaku_collected" class="danmaku-status success">已采集</span>
+              <span v-else class="danmaku-status">
+                {{ selectedVideo.danmaku_status === 'unavailable'
+                  ? '作品不可用'
+                  : selectedVideo.danmaku_status === 'failed'
+                    ? '采集失败'
+                    : '未完成采集'
+                }}
+              </span>
+            </div>
+
+            <div class="player-actions">
+              <button
+                type="button"
+                class="player-action"
+                :class="{ active: danmakuEnabled }"
+                :disabled="!hasDanmaku"
+                @click="danmakuEnabled = !danmakuEnabled"
+              >
+                {{ danmakuEnabled ? '弹幕：开' : '弹幕：关' }}
+              </button>
+
+              <button type="button" class="player-action fullscreen-action" @click="toggleFullscreen">
+                <span>⛶</span>
+                全屏
+              </button>
+            </div>
+          </div>
+
           <p class="modal-desc">{{ selectedVideo.desc || '（无视频文案）' }}</p>
           <a class="douyin-link" :href="selectedVideo.author?.author_url" target="_blank" rel="noopener noreferrer">打开抖音作者主页 ↗</a>
         </section>
