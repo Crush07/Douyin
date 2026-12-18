@@ -1,0 +1,2 @@
+# requirements.txt
+playwright>=1.45.0

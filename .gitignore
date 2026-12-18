@@ -1,0 +1,61 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
+ENV/
+
+# ---- 环境变量与密钥 ----
+.env
+.env.*
+!.env.example
+
+# ---- Node / 前端 ----
+node_modules/
+frontend/dist/
+*.local
+
+# ---- 运行时生成的数据/输出 ----
+douban_browser_profile/
+douban_records.json
+douban_records.jsonl
+full_response.html
+repomix-output.txt
+
+# ---- 日志 ----
+*.log
+logs/
+
+# ---- 编辑器/IDE ----
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---- 操作系统 ----
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ----- repomix ----
+.repomix*
+repomix*
+
+# ----- gitingest ----
+digest.txt
+
+# ----- 应用配置信息 ----
+douyin_cookies.json
+douyin_videos.json
+author_list.json.bak
