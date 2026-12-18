@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -22,6 +23,13 @@ SCROLL_INTERVAL = 2.5
 LOGIN_WAIT = 120
 # 只收集最近 7 天的视频
 RECENT_DAYS = 7
+
+# 弹幕采集
+MAX_DANMAKU_SCROLL = 500      # 防止弹窗异常导致无限滚动
+DANMAKU_IDLE_ROUNDS = 3       # 连续 N 轮无新弹幕且已到底才结束
+DANMAKU_SCROLL_INTERVAL = 1.0  # 每轮滚动后的等待秒数
+DANMAKU_TIME_SELECTOR = "div.jpnUVawc"     # 弹幕时间列的 class
+DANMAKU_CONTENT_SELECTOR = "div.erMWrDbp"  # 弹幕内容列的 class
 # ========================
 
 # ---- 全局状态 ----
@@ -36,6 +44,8 @@ current_author_url: str | None = None
 # 指向当前作者本轮的 videos，便于滚动计数/日志
 result_list: list = []
 finished = asyncio.Event()
+# 弹幕采集期间屏蔽作品接口监听，避免视频详情页的响应污染作品列表
+collecting_danmaku = False
 
 
 def log(msg: str) -> None:
@@ -137,6 +147,9 @@ def load_existing_results() -> None:
                 continue
             # 已保存的视频全部保留，避免下次运行时被 7 天窗口 progressively 清掉；
             # 7 天过滤只作用于新抓取的视频（见 on_response）。
+            if video.get("danmaku_collected") is True and not video.get("danmaku_status"):
+                # 兼容旧数据：历史上采集成功的记录没有 danmaku_status 字段
+                video["danmaku_status"] = "collected"
             seen_ids.add(aweme_id)
             author["videos"].append(video)
 
@@ -262,6 +275,9 @@ def author_url_from_response(response: Response) -> str | None:
 
 async def on_response(response: Response) -> None:
     """监听响应比监听 request 更稳，不需要在 request 回调里 await response。"""
+    if collecting_danmaku:
+        # 弹幕阶段会进入作品详情页，这里的接口响应与作者作品列表无关
+        return
     if "aweme/v1/web/aweme/post/" not in response.url:
         return
 
@@ -308,6 +324,12 @@ async def on_response(response: Response) -> None:
                 "create_time": item.get("create_time"),
                 "cover": item.get("video", {}).get("cover", {}).get("url_list", []),
                 "video_url": item.get("video", {}).get("play_addr", {}).get("url_list", []),
+                # 弹幕默认为未采集，失败时保持 false 以便下次续采
+                "danmaku": [],
+                "danmaku_count": 0,
+                "danmaku_collected": False,
+                # pending / collected / unavailable / failed
+                "danmaku_status": "pending",
             }
         )
     log(f"累计去重后 {len(author['videos'])} 条")
@@ -318,8 +340,406 @@ async def on_response(response: Response) -> None:
         finished.set()
 
 
+async def extract_danmaku_from_dialog(dialog) -> list[dict]:
+    """提取弹幕时间和内容，不采集第三列互动信息。"""
+    uls = dialog.locator("ul")
+    ul_count = await uls.count()
+    if ul_count != 1:
+        # 抖音 DOM 更新后可能误采到别的列表，宁可失败也不写错数据
+        raise RuntimeError(f"弹幕弹窗 ul 数量异常: {ul_count}")
+
+    ul = uls.first
+    li_count = await ul.locator("li").count()
+    if li_count == 0:
+        return []
+
+    rows = await ul.evaluate(
+        """
+        (ul, [timeSelector, contentSelector]) => {
+            return Array.from(ul.querySelectorAll('li')).map(li => {
+                const timeEl = li.querySelector(`:scope > ${timeSelector}`);
+                const contentEl = li.querySelector(`:scope > ${contentSelector}`);
+                return {
+                    time: timeEl ? (timeEl.innerText || '').trim() : '',
+                    content: contentEl ? (contentEl.innerText || '').trim() : '',
+                };
+            });
+        }
+        """,
+        [DANMAKU_TIME_SELECTOR, DANMAKU_CONTENT_SELECTOR],
+    )
+
+    result: list[dict] = []
+    for row in rows:
+        if not row["time"] or not row["content"]:
+            continue
+        result.append({"time": row["time"], "content": row["content"]})
+
+    if not result:
+        raise RuntimeError(
+            f"弹幕 DOM 结构可能已变化：{li_count} 个 li 均未提取到时间和内容"
+        )
+    return result
+
+
+async def scroll_danmaku_dialog(dialog) -> dict:
+    """滚动弹幕弹窗内部真正可滚动的容器，而不是整个页面。"""
+    return await dialog.evaluate(
+        """
+        dialog => {
+            const ul = dialog.querySelector('ul');
+            const elements = [dialog, ...dialog.querySelectorAll('*')];
+            // 只在弹幕列表自身及其祖先中找，避免误滚动弹窗里的其他区域
+            const candidates = elements.filter(el => {
+                if (ul && !el.contains(ul)) return false;
+                return el.scrollHeight > el.clientHeight + 5;
+            });
+            const overflowRank = el =>
+                ['auto', 'scroll'].includes(getComputedStyle(el).overflowY) ? 1 : 0;
+            // overflow: auto/scroll 优先，其次选择内容高度最大的容器
+            candidates.sort((a, b) => {
+                const rank = overflowRank(b) - overflowRank(a);
+                return rank !== 0 ? rank : b.scrollHeight - a.scrollHeight;
+            });
+            const target = candidates[0] || dialog;
+
+            target.scrollTo({
+                top: target.scrollHeight,
+                behavior: 'instant'
+            });
+            return {
+                scrollTop: target.scrollTop,
+                scrollHeight: target.scrollHeight,
+                clientHeight: target.clientHeight,
+                atBottom:
+                    target.scrollTop + target.clientHeight >=
+                    target.scrollHeight - 5,
+            };
+        }
+        """
+    )
+
+
+async def diagnose_danmaku_container(page: Page) -> dict:
+    """完整诊断弹幕容器内部的交互元素。"""
+    diagnostic = await page.evaluate(
+        """
+        () => {
+            const container = document.querySelector(
+                '[data-e2e="danmaku-container"]'
+            );
+            if (!container) {
+                return { found: false };
+            }
+            return {
+                found: true,
+                html: container.outerHTML,
+                elements: Array.from(
+                    container.querySelectorAll('*')
+                ).map((el, index) => {
+                    const rect = el.getBoundingClientRect();
+                    const style = getComputedStyle(el);
+                    return {
+                        index,
+                        tag: el.tagName,
+                        className: el.className,
+                        text: (el.innerText || '').trim(),
+                        title: el.getAttribute('title'),
+                        ariaLabel: el.getAttribute('aria-label'),
+                        ariaDescribedby: el.getAttribute('aria-describedby'),
+                        dataPopupid: el.getAttribute('data-popupid'),
+                        role: el.getAttribute('role'),
+                        tabindex: el.getAttribute('tabindex'),
+                        display: style.display,
+                        visibility: style.visibility,
+                        width: rect.width,
+                        height: rect.height,
+                        html: el.outerHTML.slice(0, 1000)
+                    };
+                })
+            };
+        }
+        """
+    )
+    log(
+        "弹幕容器完整诊断："
+        + json.dumps(diagnostic, ensure_ascii=False, indent=2)
+    )
+    return diagnostic
+
+
+async def diagnose_danmaku_hover(page: Page):
+    """逐个悬浮弹幕容器中的交互元素，观察 Tooltip。"""
+    container = page.locator('[data-e2e="danmaku-container"]')
+    targets = container.locator('[tabindex], [role="button"], button')
+    count = await targets.count()
+    log(f"弹幕交互元素数量：{count}")
+    for i in range(count):
+        target = targets.nth(i)
+        try:
+            if not await target.is_visible():
+                continue
+            outer_html = await target.evaluate("el => el.outerHTML")
+            log(f"尝试悬浮元素[{i}]：{outer_html[:500]}")
+            await target.hover(timeout=3000)
+            await page.wait_for_timeout(800)
+            tooltip = await page.evaluate(
+                """
+                () => Array.from(
+                    document.querySelectorAll(
+                        '[role="tooltip"], [data-popupid]'
+                    )
+                ).filter(el => {
+                    const s = getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    return s.display !== 'none'
+                        && s.visibility !== 'hidden'
+                        && r.width > 0
+                        && r.height > 0;
+                }).map(el => ({
+                    text: (el.innerText || '').trim(),
+                    html: el.outerHTML.slice(0, 1000)
+                }))
+                """
+            )
+            log(
+                f"悬浮元素[{i}]后的 Tooltip："
+                + json.dumps(tooltip, ensure_ascii=False)
+            )
+        except Exception as e:
+            log(f"悬浮元素[{i}]失败：{e}")
+
+
+async def open_danmaku_dialog(page: Page):
+    """打开弹幕设置面板并进入弹幕列表，返回弹幕弹窗 locator。"""
+    container = page.locator('[data-e2e="danmaku-container"]')
+    # 先等 DOM 节点出现，不要求立即可见
+    await container.first.wait_for(state="attached", timeout=20000)
+    # attached 不代表可交互，点击前仍要求容器真实可见
+    await container.first.wait_for(state="visible", timeout=10000)
+
+    # 弹幕设置入口是容器内第二个「弹」图标：它没有 aria/tabindex，
+    # 只能按结构定位（class 是动态哈希，仅作首选，失效时退回层级结构）
+    panel = page.locator(".danmu-setting-box")
+    if not await panel.is_visible():
+        settings_icon = container.first.locator(".GxFEyIfr")
+        if await settings_icon.count() == 0:
+            settings_icon = container.first.locator("xpath=./div/div[2]")
+        await settings_icon.first.click(timeout=5000)
+    await panel.wait_for(state="visible", timeout=5000)
+    log("弹幕设置面板已打开")
+
+    # 「弹幕列表」文本只在设置面板打开后才会挂载到 DOM
+    entry = panel.get_by_text("弹幕列表", exact=True)
+    if await entry.count() == 0:
+        entry = panel.locator(".getvfC08").last
+    await entry.first.click(timeout=5000)
+    log("已点击「弹幕列表」")
+
+    dialog = page.locator('[role="dialog"]:visible').filter(has=page.locator("ul")).last
+    await dialog.wait_for(state="visible", timeout=10000)
+    # 只等第一个 ul 出现，数量是否唯一交给 extract 时严格校验
+    await dialog.locator("ul").first.wait_for(state="attached", timeout=10000)
+    return dialog
+
+
+async def collect_danmaku(page: Page, video: dict) -> list[dict]:
+    """打开弹幕列表，边滚动边保存，直到到底且连续无新弹幕。"""
+    expected_id = str(video.get("aweme_id") or "")
+    dialog = await open_danmaku_dialog(page)
+
+    # 接着上次未完成的部分继续采，按 (时间, 内容) 去重
+    all_danmaku: list[dict] = list(video.get("danmaku") or [])
+    seen: set[tuple] = {(d.get("time"), d.get("content")) for d in all_danmaku}
+    idle = 0
+
+    for round_no in range(1, MAX_DANMAKU_SCROLL + 1):
+        # 每轮先确认页面仍停留在目标作品，防止 SPA 自动切换后采到别的作品弹幕
+        current_id = aweme_id_from_url(page.url)
+        if expected_id and current_id and current_id != expected_id:
+            raise RuntimeError(
+                f"页面已切换到其他作品：期望 {expected_id}，当前 {current_id}"
+            )
+        current = await extract_danmaku_from_dialog(dialog)
+        new_count = 0
+        for item in current:
+            key = (item["time"], item["content"])
+            if key in seen:
+                continue
+            seen.add(key)
+            all_danmaku.append(item)
+            new_count += 1
+
+        if new_count:
+            # 每轮有新弹幕就增量落盘，浏览器中途退出也不丢已采数据
+            video["danmaku"] = all_danmaku
+            video["danmaku_count"] = len(all_danmaku)
+            video["danmaku_collected"] = False
+            save_results()
+            idle = 0
+        else:
+            idle += 1
+
+        scroll = await scroll_danmaku_dialog(dialog)
+        log(
+            f"弹幕第 {round_no} 轮：新增 {new_count}，累计 {len(all_danmaku)}，"
+            f"atBottom={scroll['atBottom']} "
+            f"({scroll['scrollTop'] + scroll['clientHeight']}/{scroll['scrollHeight']})"
+        )
+
+        if scroll["atBottom"] and idle >= DANMAKU_IDLE_ROUNDS:
+            # 到底且连续多轮没有新数据，视为完整采集（空弹幕也走这里）
+            log(f"弹幕已到底，连续 {DANMAKU_IDLE_ROUNDS} 轮无新数据，采集完成")
+            break
+
+        await page.wait_for_timeout(int(DANMAKU_SCROLL_INTERVAL * 1000))
+    else:
+        raise RuntimeError(
+            f"达到最大滚动次数 {MAX_DANMAKU_SCROLL}，弹幕可能未加载完整"
+        )
+
+    video["danmaku"] = all_danmaku
+    video["danmaku_count"] = len(all_danmaku)
+    return all_danmaku
+
+
+def is_valid_video(video: dict) -> bool:
+    """判断作品是否包含有效的视频播放地址。"""
+    video_urls = video.get("video_url") or []
+    return any(
+        isinstance(url, str)
+        and url.startswith("https://www.douyin.com/aweme/v1/play/")
+        for url in video_urls
+    )
+
+
+# 作品下架/不存在的提示文案，合并成一次可见性检测，避免多次超时等待
+UNAVAILABLE_TEXT_PATTERN = re.compile(
+    r"你要观看的视频不存在|视频不存在|作品不存在|视频已删除|作品已删除"
+)
+
+
+def aweme_id_from_url(url: str) -> str:
+    """从作品页 URL 解析 aweme_id，兼容 /video/<id> 与 modal_id 参数。"""
+    try:
+        parts = urlsplit(url)
+    except Exception:
+        return ""
+    path_parts = [p for p in parts.path.split("/") if p]
+    for index, part in enumerate(path_parts):
+        if part == "video" and index + 1 < len(path_parts):
+            return path_parts[index + 1]
+    query = parse_qs(parts.query)
+    for key in ("modal_id", "aweme_id"):
+        values = query.get(key)
+        if values:
+            return values[0]
+    return ""
+
+
+async def is_video_unavailable(page: Page) -> bool:
+    """检测抖音作品是否已经下架或不存在。"""
+    try:
+        message = page.get_by_text(UNAVAILABLE_TEXT_PATTERN).first
+        await message.wait_for(state="visible", timeout=2500)
+    except Exception:
+        return False
+    log("检测到作品不存在提示，判定作品已下架")
+    return True
+
+
+async def reset_video_page(page: Page) -> None:
+    """清空当前作品页面，防止停留在相关推荐或自动播放页面。"""
+    try:
+        await page.goto("about:blank", wait_until="domcontentloaded", timeout=10000)
+        log("已清空当前作品页面，阻止继续停留在相关推荐页面")
+    except Exception as e:
+        log(f"页面归位失败：{e}")
+
+
+async def collect_video_danmaku(page: Page, video: dict) -> bool:
+    """进入指定作品详情页并采集弹幕；失败时保留 danmaku_collected=False。"""
+    aweme_id = str(video.get("aweme_id") or "")
+    if not aweme_id:
+        return False
+
+    video_url = f"https://www.douyin.com/video/{aweme_id}"
+    try:
+        log(f"开始采集作品弹幕: {aweme_id}")
+        # 直接用作品 URL 进入，避免作者主页滚动后卡片定位器失效
+        await page.goto(video_url, wait_until="domcontentloaded", timeout=WAIT_TIMEOUT)
+        # 等待页面主体加载
+        await page.locator("body").wait_for(state="visible", timeout=10000)
+
+        # 1. 进入页面后先检测下架提示，避免白等弹幕容器
+        if await is_video_unavailable(page):
+            video["danmaku_status"] = "unavailable"
+            video["danmaku_collected"] = False
+            save_results()
+            log(f"作品已下架或不存在，跳过弹幕采集: {aweme_id}")
+            await reset_video_page(page)
+            return False
+
+        # 2. 校验当前页面仍是目标作品，防止自动跳转到相关推荐
+        current_id = aweme_id_from_url(page.url)
+        if current_id and current_id != aweme_id:
+            raise RuntimeError(
+                f"页面已跳转到其他作品：期望 {aweme_id}，当前 {current_id}"
+            )
+
+        # 3. 等待弹幕容器挂载到 DOM，最多 20 秒
+        container = page.locator('[data-e2e="danmaku-container"]')
+        await container.first.wait_for(state="attached", timeout=20000)
+        await page.wait_for_timeout(3000)
+
+        # 4. 再次检测，防止页面加载期间出现下架提示
+        if await is_video_unavailable(page):
+            video["danmaku_status"] = "unavailable"
+            video["danmaku_collected"] = False
+            save_results()
+            log(f"加载过程中作品变为不可用: {aweme_id}")
+            await reset_video_page(page)
+            return False
+
+        # 5. 采集弹幕
+        await diagnose_danmaku_container(page)
+        danmaku = await collect_danmaku(page, video)
+
+        # 6. 采集结束后再次确认作品未被切换
+        current_id = aweme_id_from_url(page.url)
+        if current_id and current_id != aweme_id:
+            raise RuntimeError(
+                f"采集结束时页面已切换到其他作品：期望 {aweme_id}，当前 {current_id}"
+            )
+
+        # 7. 标记采集成功
+        video["danmaku"] = danmaku
+        video["danmaku_count"] = len(danmaku)
+        video["danmaku_collected"] = True
+        video["danmaku_status"] = "collected"
+        save_results()
+        log(f"作品弹幕采集完成：{aweme_id}，共 {len(danmaku)} 条")
+        return True
+    except Exception as e:
+        video["danmaku_collected"] = False
+        video["danmaku_status"] = "failed"
+        video["danmaku_count"] = len(video.get("danmaku") or [])
+        log(f"作品弹幕采集失败：{aweme_id}：{type(e).__name__}: {e}")
+        log(f"当前 URL: {page.url}")
+        try:
+            screenshot_path = f"debug_danmaku_{aweme_id}.png"
+            await page.screenshot(path=screenshot_path, full_page=False)
+            log(f"已保存失败截图: {screenshot_path}")
+        except Exception as debug_error:
+            log(f"截图失败: {debug_error}")
+        # 失败后也清空页面，避免下一轮误操作
+        await reset_video_page(page)
+        save_results()
+        return False
+
+
 async def main() -> None:
-    global current_author_url, result_list
+    global current_author_url, result_list, collecting_danmaku
 
     # 先加载已有数据，再开始增量抓取
     load_existing_results()
@@ -382,6 +802,45 @@ async def main() -> None:
                 current_author_url = None
                 log(f"博主抓取完成：{url}，共 {len(result_list)} 条")
                 save_results()
+
+                # ================================
+                # 第二阶段：遍历作品采集弹幕
+                # ================================
+                collecting_danmaku = True
+                try:
+                    # 只保留具有指定视频播放地址的作品
+                    video_list = [
+                        video for video in result_list
+                        if is_valid_video(video)
+                    ]
+                    total = len(video_list)
+                    log(
+                        f"当前作者作品：{len(result_list)} 条，"
+                        f"符合视频播放地址条件：{total} 条，"
+                        f"过滤：{len(result_list) - total} 条"
+                    )
+                    for index, video in enumerate(video_list, 1):
+                        aweme_id = str(video.get("aweme_id") or "")
+                        if not aweme_id:
+                            continue
+                        # 已完成或确认下架的作品直接跳过，实现断点续采
+                        status = video.get("danmaku_status")
+                        if video.get("danmaku_collected") is True or status in (
+                            "collected",
+                            "unavailable",
+                        ):
+                            log(
+                                f"[{index}/{total}] 已处理，跳过: "
+                                f"{aweme_id}，状态={status}"
+                            )
+                            continue
+                        log(f"[{index}/{total}] 开始处理作品: {aweme_id}")
+                        await collect_video_danmaku(page, video)
+                        # 控制访问频率
+                        await page.wait_for_timeout(1500)
+                finally:
+                    collecting_danmaku = False
+                log(f"作者作品弹幕采集阶段结束: {url}")
 
                 # 滚动过程中 cookie 会被刷新，每抓完一个博主存一次
                 save_cookies(await context.cookies())
